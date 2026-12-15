@@ -9,6 +9,8 @@ import { CippSharePointQuotaCard } from '../../../../components/CippCards/CippSh
 import { CippDataTable } from '../../../../components/CippTable/CippDataTable'
 import { CippApiDialog } from '../../../../components/CippComponents/CippApiDialog'
 import { CippStorageCleanupDrawer } from '../../../../components/CippComponents/CippStorageCleanupDrawer'
+import { CippSharePointArchiveReadiness } from '../../../../components/CippComponents/CippSharePointArchiveReadiness'
+import { StorageReportButton } from '../../../../components/CippPdf/StorageReportButton'
 import { useDialog } from '../../../../hooks/use-dialog'
 import { ApiGetCall } from '../../../../api/ApiCall'
 import { useSettings } from '../../../../hooks/use-settings'
@@ -49,6 +51,8 @@ import {
   ExclamationTriangleIcon,
 } from '@heroicons/react/24/outline'
 import { CippHead } from '../../../../components/CippComponents/CippHead'
+import { CippIcons } from '../../../../utils/icon-registry'
+import { isMultiTenant, tenantScope } from '../../../../utils/tenant-selection'
 import {
   buildCleanupOpportunities,
   formatCleanupBytes,
@@ -64,6 +68,11 @@ const TOP_SITES_CHART = 10
 
 const syncRows = [{ Name: 'SharePointSiteUsage' }, { Name: 'OneDriveUsage' }]
 const cleanupScanRows = [{ Name: 'StorageCleanupScan' }]
+
+const ARCHIVE_SITE_CONFIRM =
+  'Archive the whole site [displayName]? Nobody will be able to open the site or any file in it until it is reactivated, which is instant for the first 7 days and can take up to 24 hours after that. The site stops counting towards SharePoint storage and is held in Microsoft 365 Archive instead. A hub site must be unregistered first, and the private and shared channel sites of a team are not archived with it.'
+const REACTIVATE_SITE_CONFIRM =
+  'Reactivate the archived site [displayName]? A site archived in the last 7 days comes back straight away; an older one can take up to 24 hours. Once it is back it counts towards SharePoint storage again.'
 
 /** Teams-connected SPO sites — same heuristic as Sharing Report (Group) plus channel sites. */
 const isTeamsConnectedSite = (row) => {
@@ -100,7 +109,7 @@ const quotaDefaultsFromRow = (row) => {
 const formatSetQuotaPayload = (row, formData, tenantFilter) => {
   const formatRow = (siteRow) => {
     const payload = {
-      tenantFilter: siteRow.Tenant ?? tenantFilter,
+      ...tenantScope(siteRow.Tenant ?? tenantFilter),
       SiteUrl: siteRow.webUrl,
     }
     const storageMax = parseInt(formData.StorageMaximumLevel, 10)
@@ -300,38 +309,50 @@ const Page = () => {
   const [inventoryTab, setInventoryTab] = useState(0)
   const [topSitesMetric, setTopSitesMetric] = useState('percent')
 
-  const waiting = !!currentTenant && currentTenant !== 'AllTenants'
-  const spQueryKey = `ListSites-SharePointSiteUsage-${currentTenant}-true`
-  const odQueryKey = `ListSites-OneDriveUsageAccount-${currentTenant}-true`
+  const waiting = !!currentTenant && !isMultiTenant(currentTenant)
+  const spQueryKey = `StorageReport-SharePointSiteUsage-${currentTenant}`
+  const odQueryKey = `StorageReport-OneDriveUsageAccount-${currentTenant}`
   const cleanupQueryKey = `ListStorageCleanupScan-${currentTenant}`
+  const archiveSettingsQueryKey = `ListSharePointArchiveSettings-${currentTenant}`
 
   const spUsage = ApiGetCall({
     url: '/api/ListSites?type=SharePointSiteUsage&UseReportDB=true',
-    data: { tenantFilter: currentTenant },
+    data: { ...tenantScope(currentTenant) },
     queryKey: spQueryKey,
     waiting,
   })
 
   const odUsage = ApiGetCall({
     url: '/api/ListSites?type=OneDriveUsageAccount&UseReportDB=true',
-    data: { tenantFilter: currentTenant },
+    data: { ...tenantScope(currentTenant) },
     queryKey: odQueryKey,
     waiting,
   })
 
   const quota = ApiGetCall({
     url: '/api/ListSharepointQuota',
-    data: { tenantFilter: currentTenant },
+    data: { ...tenantScope(currentTenant) },
     queryKey: `${currentTenant}-ListSharepointQuota`,
     waiting: waiting && canReadQuota,
   })
 
   const cleanupScan = ApiGetCall({
     url: '/api/ListStorageCleanupScan',
-    data: { tenantFilter: currentTenant },
+    data: { ...tenantScope(currentTenant) },
     queryKey: cleanupQueryKey,
     waiting,
   })
+
+  const archiveSettingsQuery = ApiGetCall({
+    url: '/api/ListSharePointArchiveSettings',
+    data: { ...tenantScope(currentTenant) },
+    queryKey: archiveSettingsQueryKey,
+    waiting: canReadQuota ? waiting : false,
+    retry: false,
+  })
+  const archiveSettings = Array.isArray(archiveSettingsQuery.data)
+    ? archiveSettingsQuery.data[0]
+    : null
 
   const rawSpRows = useMemo(
     () => enrichUsageRows(Array.isArray(spUsage.data) ? spUsage.data : EMPTY_ROWS),
@@ -390,8 +411,14 @@ const Page = () => {
   const byTemplate = useMemo(() => templateBreakdown(spRows), [spRows])
   const topSites = useMemo(() => topSitesByGb(spRows), [spRows])
   const canShowTopSitesPercent = Number.isFinite(tenantUsedGb) && tenantUsedGb > 0
+  // The quota view needs the tenant quota, which only the SharePoint admin read returns.
+  const tenantQuotaGb = Number(quota.data?.TenantStorageMB) / 1024
+  const canShowTopSitesQuota = Number.isFinite(tenantQuotaGb) && tenantQuotaGb > 0
   const effectiveTopSitesMetric =
-    topSitesMetric === 'percent' && !canShowTopSitesPercent ? 'gb' : topSitesMetric
+    (topSitesMetric === 'percent' && !canShowTopSitesPercent) ||
+    (topSitesMetric === 'quota' && !canShowTopSitesQuota)
+      ? 'gb'
+      : topSitesMetric
   const topSitesChartSeries = useMemo(() => {
     if (effectiveTopSitesMetric === 'percent') {
       return topSites.map((item) => {
@@ -399,18 +426,27 @@ const Page = () => {
         return Number.isFinite(pct) ? pct : 0
       })
     }
+    if (effectiveTopSitesMetric === 'quota') {
+      // A single site can exceed the quota, so this is not capped at 100.
+      return topSites.map((item) => percentOf(item.storageUsedInGigabytes, tenantQuotaGb) ?? 0)
+    }
     return topSites.map((item) => Number(item.storageUsedInGigabytes) || 0)
-  }, [topSites, effectiveTopSitesMetric])
+  }, [topSites, effectiveTopSitesMetric, tenantQuotaGb])
   const fileArchiveBytes = useMemo(() => sumArchiveBytes(spRows), [spRows])
   const sitesWithFileArchive = useMemo(
     () => spRows.filter((row) => Number(row.archivedFileDiskUsedBytes) > 0).length,
     [spRows]
   )
   const archiveMetricsAvailable = useMemo(() => hasArchiveMetrics(rawSpRows), [rawSpRows])
+  const sitesBlockingFileArchive = useMemo(
+    () => spRows.filter((row) => row.allowFileArchive === false && !isSystemSite(row)).length,
+    [spRows]
+  )
 
   const [selectedSites, setSelectedSites] = useState([])
   const [cleanupOpen, setCleanupOpen] = useState(false)
   const [cleanupFocus, setCleanupFocus] = useState(null)
+
 
   const canWriteSite = checkPermissions(['Sharepoint.Site.ReadWrite'])
   const canSync = checkPermissions(['Sharepoint.Reports.ReadWrite'])
@@ -420,6 +456,26 @@ const Page = () => {
     const raw = cleanupScan.data?.scans
     return raw && typeof raw === 'object' ? raw : EMPTY_SCANS
   }, [cleanupScan.data?.scans])
+
+  // scans is keyed by both the raw and normalised site URL, so one site can appear twice.
+  const libraryRows = useMemo(() => {
+    const siteNames = new Map(
+      rawSpRows.map((row) => [String(row.webUrl).replace(/\/+$/, ''), row.displayName])
+    )
+    const rows = new Map()
+    for (const scan of Object.values(cleanupScans)) {
+      for (const lib of scan?.libraries ?? []) {
+        const total = Number(lib.storageUsedInBytes)
+        const versions = Number(lib.versionEstimateBytes)
+        rows.set(`${lib.siteUrl}|${lib.id}`, {
+          ...lib,
+          siteName: siteNames.get(lib.siteUrl) ?? lib.siteUrl,
+          versionPercent: percentOf(versions, total),
+        })
+      }
+    }
+    return [...rows.values()]
+  }, [cleanupScans, rawSpRows])
 
   const opportunities = useMemo(
     () => buildCleanupOpportunities(spRows, cleanupScans),
@@ -536,6 +592,25 @@ const Page = () => {
     },
   ]
 
+  const canManageSite = (row) => {
+    const site = Array.isArray(row) ? row[0] : row
+    return Boolean(site?.webUrl) && !isSystemSite(site) && canWriteSite
+  }
+
+  // Rows cached before the site archive state was collected have none, so both actions stay offered.
+  const siteArchiveStatus = (row) => (Array.isArray(row) ? row[0] : row)?.archiveStatus
+  const siteArchiveStatusAvailable = rawSpRows.some((row) => row.archiveStatus)
+
+  const siteIdentityPayload = (row) => {
+    const formatRow = (siteRow) => ({
+      ...tenantScope(siteRow.Tenant ?? currentTenant),
+      SiteUrl: siteRow.webUrl,
+      SiteId: siteRow.siteId,
+      WebId: siteRow.webId,
+    })
+    return Array.isArray(row) ? row.map(formatRow) : formatRow(row)
+  }
+
   const siteActions = [
     {
       label: 'Cleanup…',
@@ -584,6 +659,58 @@ const Page = () => {
         formatSetQuotaPayload(row, formData, currentTenant),
       multiPost: false,
       allowResubmit: true,
+    },
+    {
+      label: 'File archiving…',
+      type: 'POST',
+      icon: <CippIcons.Archive fontSize="small" />,
+      url: '/api/ExecSetSiteProperties',
+      confirmText:
+        'Choose whether users can archive files on [displayName] with Microsoft 365 Archive. Turning it off only stops new files being archived: files that are already archived stay archived and can still be reactivated. The change applies straight away, but this switch and the banner above keep showing the old setting until the next Sync usage.',
+      condition: canManageSite,
+      defaultvalues: (row) => ({
+        AllowFileArchive: (Array.isArray(row) ? row[0] : row)?.allowFileArchive !== false,
+      }),
+      fields: [
+        {
+          type: 'switch',
+          name: 'AllowFileArchive',
+          label: 'Allow users to archive files on this site',
+        },
+      ],
+      customDataformatter: (row, _action, formData) => {
+        const formatRow = (siteRow) => ({
+          ...tenantScope(siteRow.Tenant ?? currentTenant),
+          SiteUrl: siteRow.webUrl,
+          AllowFileArchive: Boolean(formData.AllowFileArchive),
+        })
+        return Array.isArray(row) ? row.map(formatRow) : formatRow(row)
+      },
+      multiPost: false,
+      allowResubmit: true,
+    },
+    {
+      label: 'Archive site…',
+      type: 'POST',
+      icon: <CippIcons.Archive fontSize="small" />,
+      url: '/api/ExecArchiveSite',
+      customDataformatter: siteIdentityPayload,
+      confirmText: ARCHIVE_SITE_CONFIRM,
+      condition: (row) =>
+        canManageSite(row) && !['archived', 'reactivating'].includes(siteArchiveStatus(row)),
+      multiPost: false,
+      hideBulk: true,
+    },
+    {
+      label: 'Reactivate site…',
+      type: 'POST',
+      icon: <CippIcons.Unarchive />,
+      url: '/api/ExecReactivateSite',
+      customDataformatter: siteIdentityPayload,
+      confirmText: REACTIVATE_SITE_CONFIRM,
+      condition: (row) =>
+        canManageSite(row) && !['active', 'reactivating'].includes(siteArchiveStatus(row)),
+      multiPost: false,
     },
     {
       label: 'Open in SharePoint',
@@ -661,7 +788,7 @@ const Page = () => {
         api: {
           url: '/api/ListSiteBrowser',
           data: {
-            tenantFilter: currentTenant,
+            ...tenantScope(currentTenant),
             SiteUrl: '[webUrl]',
           },
           dataKey: 'Results',
@@ -697,7 +824,7 @@ const Page = () => {
       <CippHead title="Storage Report" />
       <Container maxWidth={false} sx={{ flexGrow: 1, py: 2 }}>
         <Grid container spacing={2}>
-          {currentTenant === 'AllTenants' ? (
+          {isMultiTenant(currentTenant) ? (
             <Grid size={{ md: 4, xs: 12 }}>
               <CippImageCard
                 title="Not supported"
@@ -710,20 +837,19 @@ const Page = () => {
               <Grid size={{ md: 12, xs: 12 }}>
                 <Stack
                   direction="row"
-                  alignItems="flex-start"
-                  justifyContent="space-between"
                   useFlexGap
-                  flexWrap="wrap"
                   spacing={1}
-                  sx={{ mb: 1 }}
+                  sx={{ alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', mb: 1 }}
                 >
                   <Stack spacing={0.25} sx={{ flex: '1 1 280px', minWidth: 0 }}>
                     <Typography variant="h5">Storage Report</Typography>
                     <Typography variant="body2" color="text.secondary">
                       Tenant health for SharePoint, Teams-connected sites, and OneDrive — where
-                      capacity is used. Teams storage is SharePoint capacity on group/channel sites,
-                      not a separate pool. File-level M365 Archive usage is included after usage
-                      sync when SharePoint admin access is available.
+                      capacity is used. "Teams sites" are the SharePoint team sites behind Microsoft
+                      365 groups and Teams channels; "SharePoint sites" are every other site, such as
+                      communication sites. Both count against the same tenant storage quota; OneDrive
+                      does not. File-level M365 Archive usage is included after usage sync when
+                      SharePoint admin access is available.
                     </Typography>
                     {(usageRefreshedAt || cleanupRefreshedAt) && (
                       <Typography variant="body2" sx={{ color: 'text.secondary' }}>
@@ -737,17 +863,23 @@ const Page = () => {
                       </Typography>
                     )}
                   </Stack>
-                  <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
+                  <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
                     <CippQueryRefreshButton
-                      queryKeys={[...refreshKeys, ...cleanupRefreshKeys]}
-                      isFetching={isFetching || cleanupScan.isFetching}
+                      queryKeys={[...refreshKeys, ...cleanupRefreshKeys, archiveSettingsQueryKey]}
+                      isFetching={
+                        isFetching || cleanupScan.isFetching || archiveSettingsQuery.isFetching
+                      }
+                    />
+                    <StorageReportButton
+                      tenantName={currentTenant}
+                      disabled={rawSpRows.length === 0 && odRowsBase.length === 0}
                     />
                     <CippMultiQueueTracker
                       queueIds={syncQueueIds}
                       relatedQueryKeys={refreshKeys}
                       label="Usage sync"
                     />
-                    <Tooltip title="Refresh SharePoint site usage and OneDrive sizes for charts, tables, and near-quota / inactive views.">
+                    <Tooltip title={canSync ? 'Refresh SharePoint site usage and OneDrive sizes for charts, tables, and near-quota / inactive views.' : 'Requires the Sharepoint.Reports.ReadWrite permission'}>
                       <span>
                         <Button
                           size="small"
@@ -772,7 +904,7 @@ const Page = () => {
                       relatedQueryKeys={cleanupRefreshKeys}
                       label="Cleanup scan"
                     />
-                    <Tooltip title="Queue library version estimates and recycle totals for reclaim columns. Does not refresh usage sizes.">
+                    <Tooltip title={canSync ? 'Queue library version estimates and recycle totals for reclaim columns. Does not refresh usage sizes.' : 'Requires the Sharepoint.Reports.ReadWrite permission'}>
                       <span>
                         <Button
                           size="small"
@@ -804,6 +936,12 @@ const Page = () => {
                     finishes.
                   </Alert>
                 )}
+                <CippSharePointArchiveReadiness
+                  settings={archiveSettings}
+                  error={archiveSettingsQuery.isError ? archiveSettingsQuery.error : null}
+                  sitesBlocked={sitesBlockingFileArchive}
+                  hasArchiveUsage={fileArchiveBytes > 0}
+                />
                 <CippAnonymizedReportAlert show={anonymized} />
                 {!anonymized && noUsageData ? (
                   <Alert severity="warning" sx={{ mb: 1 }}>
@@ -878,7 +1016,7 @@ const Page = () => {
               </Grid>
 
               <Grid size={{ md: 12, xs: 12 }}>
-                <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mb: 0.5 }} alignItems="center">
+                <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center', mb: 0.5 }}>
                   <Chip
                     size="small"
                     color={nearQuota.length ? 'warning' : 'default'}
@@ -927,7 +1065,7 @@ const Page = () => {
                   title="Storage by Workload (GB)"
                   isFetching={isFetching}
                   chartType="donut"
-                  labels={['SharePoint', 'Teams', 'OneDrive']}
+                  labels={['SharePoint sites', 'Teams sites', 'OneDrive']}
                   chartSeries={[sharePointGb, teamsGb, odGb]}
                   totalLabel="GB"
                 />
@@ -937,7 +1075,7 @@ const Page = () => {
                   title="Files by Workload"
                   isFetching={isFetching}
                   chartType="bar"
-                  labels={['SharePoint', 'Teams', 'OneDrive']}
+                  labels={['SharePoint sites', 'Teams sites', 'OneDrive']}
                   chartSeries={[sharePointFiles, teamsFiles, odFiles]}
                   totalLabel="Files"
                 />
@@ -959,7 +1097,13 @@ const Page = () => {
                   chartType="bar"
                   labels={topSites.map((item) => item.displayName || item.webUrl || 'Site')}
                   chartSeries={topSitesChartSeries}
-                  totalLabel={effectiveTopSitesMetric === 'percent' ? '% of tenant' : 'GB'}
+                  totalLabel={
+                    effectiveTopSitesMetric === 'percent'
+                      ? '% of total tenant storage'
+                      : effectiveTopSitesMetric === 'quota'
+                        ? '% of tenant storage quota'
+                        : 'GB'
+                  }
                   headerAction={
                     <ToggleButtonGroup
                       size="small"
@@ -968,6 +1112,7 @@ const Page = () => {
                       onChange={(_e, next) => {
                         if (!next) return
                         if (next === 'percent' && !canShowTopSitesPercent) return
+                        if (next === 'quota' && !canShowTopSitesQuota) return
                         setTopSitesMetric(next)
                       }}
                       aria-label="Largest sites metric"
@@ -977,10 +1122,17 @@ const Page = () => {
                       </ToggleButton>
                       <ToggleButton
                         value="percent"
-                        aria-label="Show percent of tenant storage"
+                        aria-label="Show percent of total tenant storage used"
                         disabled={!canShowTopSitesPercent}
                       >
-                        %
+                        % of used
+                      </ToggleButton>
+                      <ToggleButton
+                        value="quota"
+                        aria-label="Show percent of tenant storage quota"
+                        disabled={!canShowTopSitesQuota}
+                      >
+                        % of quota
                       </ToggleButton>
                     </ToggleButtonGroup>
                   }
@@ -995,6 +1147,7 @@ const Page = () => {
                 >
                   <Tab label={`SharePoint Sites (${spRows.length})`} />
                   <Tab label={`OneDrive (${odRows.length})`} />
+                  <Tab label={`Libraries (${libraryRows.length})`} />
                 </Tabs>
               </Grid>
 
@@ -1014,6 +1167,7 @@ const Page = () => {
                       'libraries',
                       'displayName',
                       'workload',
+                      ...(siteArchiveStatusAvailable ? ['archiveStatus'] : []),
                       ...(hasScanned ? ['cleanupSignals', 'cleanupReclaimBytes'] : []),
                       ...(archiveMetricsAvailable
                         ? ['archivedFileDiskUsedGigabytes', 'fileArchivePercentOfSite', 'allowFileArchive']
@@ -1030,6 +1184,34 @@ const Page = () => {
                       'reportRefreshDate',
                     ]}
                     subTables={librarySubTables}
+                  />
+                </Grid>
+              ) : inventoryTab === 2 ? (
+                <Grid size={{ md: 12, xs: 12 }}>
+                  {!hasScanned && (
+                    <Alert severity="info" sx={{ mb: 1 }}>
+                      Run Scan cleanup to list every document library with its version history and
+                      version policy.
+                    </Alert>
+                  )}
+                  <CippDataTable
+                    title="Document Libraries"
+                    queryKey={`${cleanupQueryKey}-libraries`}
+                    data={libraryRows}
+                    isFetching={cleanupScan.isFetching}
+                    refreshFunction={cleanupScan}
+                    defaultSorting={[{ id: 'versionEstimateBytes', desc: true }]}
+                    simpleColumns={[
+                      'siteName',
+                      'displayName',
+                      'storageUsedInBytes',
+                      'fileStreamSizeInBytes',
+                      'versionEstimateBytes',
+                      'versionPercent',
+                      'versionPolicy',
+                      'fileCount',
+                      'webUrl',
+                    ]}
                   />
                 </Grid>
               ) : (
@@ -1129,6 +1311,6 @@ const Page = () => {
   )
 }
 
-Page.getLayout = (page) => <DashboardLayout>{page}</DashboardLayout>
+Page.getLayout = (page) => <DashboardLayout tenantGroupSupport={true}>{page}</DashboardLayout>
 
 export default Page

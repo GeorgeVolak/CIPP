@@ -6,6 +6,7 @@ import { api, getResult } from '../mocks/api-call'
 import { SharingReportButton } from '../../src/components/CippPdf/SharingReportButton'
 import { PermissionsReportButton } from '../../src/components/CippPdf/PermissionsReportButton'
 import { MailFlowReportButton } from '../../src/components/CippPdf/MailFlowReportButton'
+import { StorageReportButton } from '../../src/components/CippPdf/StorageReportButton'
 import { ShadowAIReportButton } from '../../src/components/ShadowAIReportButton'
 
 vi.mock('../../src/api/ApiCall', async () =>
@@ -17,6 +18,7 @@ const defaults = {
   sharing: 'preset-sharing',
   permissions: 'preset-permissions',
   mailFlow: 'preset-mail',
+  storage: 'preset-storage',
   shadowAI: 'preset-ai',
 }
 let fetchMock
@@ -78,6 +80,13 @@ const reports = [
     button: /export report/i,
   },
   {
+    name: 'Storage',
+    component: <StorageReportButton tenantName="Contoso" />,
+    endpoint: 'ExecGetStorageReportPdf',
+    preset: defaults.storage,
+    button: /export report/i,
+  },
+  {
     name: 'Shadow AI',
     component: (
       <ShadowAIReportButton data={{}} tenantName="Contoso" disabled={false} />
@@ -110,6 +119,30 @@ describe('Per-report PDF branding defaults', () => {
         expect(params.get('tenantFilter')).toBe(TENANT)
         expect(params.get('brandingPresetId')).toBe(preset)
       }
+    }
+  )
+
+  it.each(reports)(
+    '$name reads only the report defaults, and only once its preview opens',
+    async ({ component, button }) => {
+      const brandingReads = []
+      api.get = (opts) => {
+        if (opts.url !== '/api/ListBrandingSettings') return getResult()
+        brandingReads.push(opts)
+        return getResult({ data: { reportDefaults: defaults } })
+      }
+      renderWithProviders(component, {
+        settings: settingsWith({ currentTenant: TENANT }),
+      })
+
+      expect(brandingReads.length).toBeGreaterThan(0)
+      expect(brandingReads.every((read) => read.waiting === false)).toBe(true)
+
+      await userEvent.click(screen.getByRole('button', { name: button }))
+      await waitFor(() => expect(brandingReads.at(-1).waiting).toBe(true))
+      expect(
+        brandingReads.every((read) => read.data?.reportDefaultsOnly === true)
+      ).toBe(true)
     }
   )
 })
